@@ -39,11 +39,14 @@ from db import (
     get_user_by_session,
     delete_session,
     delete_all_sessions_for_user,
+    cleanup_expired_sessions,
+    is_default_secret_key,
     get_user_services,
     get_all_user_services,
     get_user_service,
     add_user_service,
     update_user_service,
+    merge_user_service_config,
     delete_user_service,
     delete_all_user_services,
     delete_user_account,
@@ -225,9 +228,7 @@ async def _live_fetch_and_save(user_service: dict) -> dict:
 
     async def _on_config_update(updates: dict):
         config.update(updates)
-        await update_user_service(
-            svc_id, user_service["user_id"], svc_name, config, user_service.get("category_id")
-        )
+        await merge_user_service_config(svc_id, user_service["user_id"], updates)
 
     try:
         logger.info("Starting live fetch for %s (%s, id=%s)...", svc_name, svc_type, svc_id)
@@ -382,21 +383,42 @@ async def _fetch_and_save_user_service(
 
 async def _refresh_loop():
     await asyncio.sleep(5)
+    tick = 0
     while True:
         try:
             all_services = await get_all_user_services()
             if all_services:
-                await asyncio.gather(
-                    *(_fetch_and_save_user_service(svc) for svc in all_services)
+                results = await asyncio.gather(
+                    *(_fetch_and_save_user_service(svc) for svc in all_services),
+                    return_exceptions=True,
                 )
+                for svc, res in zip(all_services, results):
+                    if isinstance(res, Exception):
+                        logger.exception(
+                            "Background refresh failed for %s (id=%s): %s",
+                            svc.get("name"),
+                            svc.get("id"),
+                            res,
+                        )
+            tick += 1
+            if tick % 60 == 0:
+                removed = await cleanup_expired_sessions()
+                if removed:
+                    logger.info("Cleaned up %d expired session(s)", removed)
         except Exception:
-            pass
+            logger.exception("Unhandled error in background refresh loop")
         await asyncio.sleep(REFRESH_SCHEDULER_TICK_SECONDS)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    if is_default_secret_key():
+        logger.warning(
+            "SECRET_KEY is using an insecure default value! "
+            "Set a strong random SECRET_KEY in your environment (e.g. `openssl rand -hex 32`)."
+        )
     await init_db()
+    await cleanup_expired_sessions()
     task = asyncio.create_task(_refresh_loop())
     yield
     task.cancel()
@@ -404,12 +426,18 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(lifespan=lifespan)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+_CORS_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv("CORS_ORIGINS", "").split(",")
+    if origin.strip()
+]
+if _CORS_ORIGINS:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_CORS_ORIGINS,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 
 # Authentication dependency
@@ -476,6 +504,35 @@ class TwoFactorVerifyRequest(BaseModel):
     code: str
 
 
+MIN_PASSWORD_LENGTH = 8
+_LOGIN_MAX_ATTEMPTS = 10
+_LOGIN_WINDOW = timedelta(minutes=5)
+_login_failures: dict[str, list[datetime]] = {}
+
+
+def _check_login_rate_limit(username: str) -> None:
+    now = datetime.now(timezone.utc)
+    cutoff = now - _LOGIN_WINDOW
+    attempts = [ts for ts in _login_failures.get(username, []) if ts > cutoff]
+    if attempts:
+        _login_failures[username] = attempts
+    else:
+        _login_failures.pop(username, None)
+    if len(attempts) >= _LOGIN_MAX_ATTEMPTS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many failed login attempts. Try again in five minutes.",
+        )
+
+
+def _record_login_failure(username: str) -> None:
+    now = datetime.now(timezone.utc)
+    cutoff = now - _LOGIN_WINDOW
+    attempts = [ts for ts in _login_failures.get(username, []) if ts > cutoff]
+    attempts.append(now)
+    _login_failures[username] = attempts
+
+
 @app.post("/api/auth/register")
 async def register(req: RegisterRequest):
     if not ENABLE_ACCOUNT_CREATION:
@@ -487,9 +544,10 @@ async def register(req: RegisterRequest):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Username must be at least 3 characters"
         )
-    if len(req.password) < 4:
+    if len(req.password) < MIN_PASSWORD_LENGTH:
         raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Password must be at least 4 characters"
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Password must be at least {MIN_PASSWORD_LENGTH} characters",
         )
     email = _normalize_email(req.email)
 
@@ -511,12 +569,20 @@ async def register(req: RegisterRequest):
 
 @app.post("/api/auth/login")
 async def login(req: AuthRequest):
+    if oidc.OIDC_ENABLED and oidc.OIDC_DISABLE_PASSWORD_LOGIN:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Password login is disabled on this instance",
+        )
     username = req.username.strip().lower()
+    _check_login_rate_limit(username)
     user = await get_user_by_username(username)
     if not user or not verify_password(req.password, user["password_hash"]):
+        _record_login_failure(username)
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid username or password"
         )
+    _login_failures.pop(username, None)
 
     challenge_token = await mfa.begin_login(user["id"])
     if challenge_token:
@@ -577,8 +643,11 @@ class UpdatePasswordRequest(BaseModel):
 async def update_password(req: UpdatePasswordRequest, user: dict = Depends(get_current_user)):
     row = await db.ensure_2fa_row(user["id"])
     await _reauthenticate(user, row, req.current_password)
-    if len(req.new_password) < 4:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Password must be at least 4 characters")
+    if len(req.new_password) < MIN_PASSWORD_LENGTH:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Password must be at least {MIN_PASSWORD_LENGTH} characters",
+        )
     await update_user_password(user["id"], req.new_password)
     token = await _rotate_session(user)
     return {"token": token, "user": _public_user(user)}
@@ -643,7 +712,7 @@ async def oidc_callback(code: Optional[str] = None, state: Optional[str] = None)
         if not code or not state or not await consume_oidc_state(state):
             raise HTTPException(status_code=400, detail="Invalid or expired sign-in attempt")
 
-        userinfo = oidc.fetch_userinfo(code)
+        userinfo = await oidc.fetch_userinfo(code)
         identifier = userinfo.get(oidc.OIDC_IDENTIFIER_FIELD)
         if not identifier:
             raise HTTPException(
@@ -673,10 +742,10 @@ async def oidc_callback(code: Optional[str] = None, state: Optional[str] = None)
 
         challenge_token = await mfa.begin_login(user["id"])
         if challenge_token:
-            return RedirectResponse(f"/oidc-callback?challenge_token={challenge_token}")
+            return RedirectResponse(f"/oidc-callback#challenge_token={quote(challenge_token)}")
 
         token = await create_session(user["id"])
-        return RedirectResponse(f"/oidc-callback?token={token}")
+        return RedirectResponse(f"/oidc-callback#token={quote(token)}")
     except HTTPException as e:
         return RedirectResponse(f"/login?oidc_error={quote(e.detail)}")
 
@@ -715,7 +784,9 @@ async def forgot_password(req: ForgotPasswordRequest):
             "This link expires in 1 hour. If you didn't request this, you can ignore this email."
         )
         try:
-            email_notifier.send(user["email"], "Reset your OpenUsage password", body)
+            await asyncio.to_thread(
+                email_notifier.send, user["email"], "Reset your OpenUsage password", body
+            )
         except email_notifier.EmailError as e:
             logger.error(f"Failed to send password reset email to {user['email']}: {e}")
 
@@ -733,8 +804,11 @@ async def reset_password(req: ResetPasswordRequest):
         await delete_password_reset_token(req.token)
         raise HTTPException(status_code=400, detail="This reset link has expired")
 
-    if len(req.new_password) < 4:
-        raise HTTPException(status_code=400, detail="Password must be at least 4 characters")
+    if len(req.new_password) < MIN_PASSWORD_LENGTH:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Password must be at least {MIN_PASSWORD_LENGTH} characters",
+        )
 
     await update_user_password(record["user_id"], req.new_password)
     await delete_all_sessions_for_user(record["user_id"])
@@ -1077,7 +1151,7 @@ class CurlItem(BaseModel):
 
 
 @app.post("/api/import-curl/claude")
-async def claude_import_curl(item: CurlItem):
+async def claude_import_curl(item: CurlItem, user: dict = Depends(get_current_user)):
     try:
         parsed = parse_curl(item.curl)
         return {"status": "ok", "org_url": parsed["url"], "cookies": parsed["cookies"]}
@@ -1086,7 +1160,7 @@ async def claude_import_curl(item: CurlItem):
 
 
 @app.post("/api/import-curl/gemini")
-async def gemini_import_curl(item: CurlItem):
+async def gemini_import_curl(item: CurlItem, user: dict = Depends(get_current_user)):
     try:
         parsed = parse_gemini_curl(item.curl)
         return {
@@ -1101,7 +1175,7 @@ async def gemini_import_curl(item: CurlItem):
 
 
 @app.post("/api/import-curl/openai")
-async def openai_import_curl(item: CurlItem):
+async def openai_import_curl(item: CurlItem, user: dict = Depends(get_current_user)):
     try:
         parsed = parse_openai_session_curl(item.curl)
         return {"status": "ok", "session_key": parsed["session_key"], "org_id": parsed["org_id"]}
@@ -1110,7 +1184,7 @@ async def openai_import_curl(item: CurlItem):
 
 
 @app.post("/api/import-curl/chatgpt")
-async def chatgpt_import_curl(item: CurlItem):
+async def chatgpt_import_curl(item: CurlItem, user: dict = Depends(get_current_user)):
     try:
         parsed = parse_chatgpt_curl(item.curl)
         return {"status": "ok", "cookies": parsed["cookies"]}
@@ -1119,7 +1193,7 @@ async def chatgpt_import_curl(item: CurlItem):
 
 
 @app.post("/api/import-curl/ollama_cloud")
-async def ollama_cloud_import_curl(item: CurlItem):
+async def ollama_cloud_import_curl(item: CurlItem, user: dict = Depends(get_current_user)):
     try:
         parsed = parse_ollama_curl(item.curl)
         return {"status": "ok", "cookies": parsed["cookies"]}
@@ -1128,7 +1202,7 @@ async def ollama_cloud_import_curl(item: CurlItem):
 
 
 @app.post("/api/import-curl/opencode")
-async def opencode_import_curl(item: CurlItem):
+async def opencode_import_curl(item: CurlItem, user: dict = Depends(get_current_user)):
     try:
         parsed = parse_opencode_curl(item.curl)
         return {"status": "ok", "cookies": parsed["cookies"], "org_id": parsed["org_id"]}
@@ -1147,8 +1221,8 @@ async def test_custom_endpoint(req: GenericTestRequest, user: dict = Depends(get
 
 # Copilot Device Flow Endpoints
 @app.post("/api/copilot/device/start")
-async def copilot_device_start():
-    return await start_device_flow()
+async def copilot_device_start(user: dict = Depends(get_current_user)):
+    return await start_device_flow(user["id"])
 
 
 class CopilotPollItem(BaseModel):
@@ -1156,9 +1230,12 @@ class CopilotPollItem(BaseModel):
 
 
 @app.post("/api/copilot/device/poll")
-async def copilot_device_poll(item: Optional[CopilotPollItem] = None):
+async def copilot_device_poll(
+    item: Optional[CopilotPollItem] = None,
+    user: dict = Depends(get_current_user),
+):
     dev_code = item.device_code if item else None
-    return await poll_device_flow(dev_code)
+    return await poll_device_flow(user["id"], dev_code)
 
 
 # Antigravity OAuth (PKCE) & Token Import Endpoints
@@ -1281,4 +1358,5 @@ async def push_test(user: dict = Depends(get_current_user)):
 # Serve the built frontend. Mounted last so it never shadows the /api/ routes
 # above; html=True gives directory index.html lookup and a 404.html fallback,
 # matching the previous nginx try_files/error_page behavior.
-app.mount("/", StaticFiles(directory="static", html=True), name="static")
+if os.path.isdir("static"):
+    app.mount("/", StaticFiles(directory="static", html=True), name="static")

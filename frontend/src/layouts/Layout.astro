@@ -522,6 +522,12 @@ const { title } = Astro.props;
         }
         localStorage.removeItem('auth_token');
         localStorage.removeItem('auth_user');
+        if ('caches' in window) {
+          try {
+            const keys = await caches.keys();
+            await Promise.all(keys.map((k) => caches.delete(k)));
+          } catch (e) {}
+        }
         window.location.href = '/login';
       });
 

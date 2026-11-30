@@ -1,11 +1,64 @@
-import aiosqlite
-import json
-import os
+import base64
 import hashlib
+import json
+import logging
+import os
 import secrets
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 
+import aiosqlite
+from cryptography.fernet import Fernet, InvalidToken
+
+logger = logging.getLogger("openusage.db")
+
 DB_PATH = os.getenv("DB_PATH", "/app/data/openusage.db")
+_CONFIG_ENC_PREFIX = "enc:v1:"
+_INSECURE_SECRET_DEFAULTS = {
+    "",
+    "change-me-in-production",
+    "change-me-generate-a-random-string",
+}
+
+
+def is_default_secret_key() -> bool:
+    return os.getenv("SECRET_KEY", "change-me-in-production").strip() in _INSECURE_SECRET_DEFAULTS
+
+
+def _config_cipher() -> Fernet:
+    secret_key = os.getenv("SECRET_KEY", "change-me-in-production")
+    key = hashlib.sha256(b"openusage-config-v1\0" + secret_key.encode()).digest()
+    return Fernet(base64.urlsafe_b64encode(key))
+
+
+def _encrypt_config(config: dict) -> str:
+    plaintext = json.dumps(config or {}).encode("utf-8")
+    token = _config_cipher().encrypt(plaintext).decode("ascii")
+    return f"{_CONFIG_ENC_PREFIX}{token}"
+
+
+def _decrypt_config(raw: str | None) -> dict:
+    if not raw:
+        return {}
+    if raw.startswith(_CONFIG_ENC_PREFIX):
+        token = raw[len(_CONFIG_ENC_PREFIX):].encode("ascii")
+        try:
+            decrypted = _config_cipher().decrypt(token).decode("utf-8")
+            return json.loads(decrypted)
+        except (InvalidToken, json.JSONDecodeError) as e:
+            logger.error("Failed to decrypt stored service config (check SECRET_KEY): %s", e)
+            return {}
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return {}
+
+
+@asynccontextmanager
+async def _connect():
+    async with aiosqlite.connect(DB_PATH, timeout=30.0) as conn:
+        await conn.execute("PRAGMA busy_timeout = 30000")
+        yield conn
 
 
 def hash_password(password: str, salt: str = None) -> str:
@@ -30,8 +83,10 @@ def verify_password(password: str, stored_hash: str) -> bool:
 
 async def init_db():
     # Remove legacy single-user database if needed or ensure directory exists
-    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-    async with aiosqlite.connect(DB_PATH) as db:
+    os.makedirs(os.path.dirname(DB_PATH) or ".", exist_ok=True)
+    async with _connect() as db:
+        await db.execute("PRAGMA journal_mode = WAL")
+        await db.execute("PRAGMA synchronous = NORMAL")
         await db.execute("""
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -190,13 +245,26 @@ async def init_db():
             )
         """)
 
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_service_usage_history_svc_id ON service_usage_history(user_service_id, id DESC)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_service_usage_history_svc_fetched ON service_usage_history(user_service_id, fetched_at)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions(expires_at)"
+        )
+        await db.execute(
+            "CREATE INDEX IF NOT EXISTS idx_user_services_user_id ON user_services(user_id)"
+        )
+
         await db.commit()
 
 
 async def create_user(username: str, password: str, email: str | None = None):
     pw_hash = hash_password(password)
     now = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         async with db.execute("SELECT COUNT(*) FROM users") as cursor:
             is_first_user = (await cursor.fetchone())[0] == 0
         cursor = await db.execute(
@@ -214,7 +282,7 @@ async def create_oidc_user(username: str, email: str) -> int:
     going to match it."""
     pw_hash = hash_password(secrets.token_urlsafe(32))
     now = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         async with db.execute("SELECT COUNT(*) FROM users") as cursor:
             is_first_user = (await cursor.fetchone())[0] == 0
         cursor = await db.execute(
@@ -226,7 +294,7 @@ async def create_oidc_user(username: str, email: str) -> int:
 
 
 async def get_user_by_email(email: str):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM users WHERE email = ?", (email,)) as cursor:
             row = await cursor.fetchone()
@@ -234,20 +302,20 @@ async def get_user_by_email(email: str):
 
 
 async def update_user_email(user_id: int, email: str):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute("UPDATE users SET email = ? WHERE id = ?", (email, user_id))
         await db.commit()
 
 
 async def update_user_password(user_id: int, new_password: str):
     pw_hash = hash_password(new_password)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute("UPDATE users SET password_hash = ? WHERE id = ?", (pw_hash, user_id))
         await db.commit()
 
 
 async def get_user_by_username(username: str):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT * FROM users WHERE username = ?", (username.lower().strip(),)
@@ -257,7 +325,7 @@ async def get_user_by_username(username: str):
 
 
 async def get_user_by_id(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT id, username, email, is_admin, created_at FROM users WHERE id = ?", (user_id,)
@@ -270,7 +338,7 @@ async def create_session(user_id: int) -> str:
     token = secrets.token_hex(32)
     now = datetime.now(timezone.utc)
     expires_at = (now + timedelta(days=30)).isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?, ?, ?, ?)",
             (token, user_id, now.isoformat(), expires_at),
@@ -282,7 +350,7 @@ async def create_session(user_id: int) -> str:
 async def get_user_by_session(token: str):
     if not token:
         return None
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             """
@@ -298,27 +366,35 @@ async def get_user_by_session(token: str):
 
 
 async def delete_session(token: str):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute("DELETE FROM sessions WHERE token = ?", (token,))
         await db.commit()
 
 
 async def delete_all_sessions_for_user(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
         await db.commit()
 
 
+async def cleanup_expired_sessions() -> int:
+    now = datetime.now(timezone.utc).isoformat()
+    async with _connect() as db:
+        cursor = await db.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+        await db.commit()
+        return cursor.rowcount or 0
+
+
 def _load_service_row(row) -> dict:
     item = dict(row)
-    item["config"] = json.loads(item["config"]) if item["config"] else {}
+    item["config"] = _decrypt_config(item.get("config"))
     item["notify_thresholds"] = json.loads(item["notify_thresholds"]) if item["notify_thresholds"] else {}
     item["store_history"] = bool(item.get("store_history"))
     return item
 
 
 async def get_user_services(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT * FROM user_services WHERE user_id = ? ORDER BY id ASC", (user_id,)
@@ -328,7 +404,7 @@ async def get_user_services(user_id: int):
 
 
 async def get_all_user_services():
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM user_services ORDER BY id ASC") as cursor:
             rows = await cursor.fetchall()
@@ -336,7 +412,7 @@ async def get_all_user_services():
 
 
 async def get_user_service(service_id: int, user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT * FROM user_services WHERE id = ? AND user_id = ?", (service_id, user_id)
@@ -356,7 +432,7 @@ async def add_user_service(
     store_history: bool = False,
 ):
     now = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         cursor = await db.execute(
             """
             INSERT INTO user_services (user_id, service_type, name, config, category_id, notify_thresholds, refresh_interval_minutes, store_history, created_at, updated_at)
@@ -366,7 +442,7 @@ async def add_user_service(
                 user_id,
                 service_type,
                 name,
-                json.dumps(config),
+                _encrypt_config(config),
                 category_id,
                 json.dumps(notify_thresholds or {}),
                 refresh_interval_minutes,
@@ -393,7 +469,7 @@ async def update_user_service(
     # None leaves the stored flag untouched (credential rotation, category
     # moves, older clients), same convention as refresh_interval_minutes.
     store_history_value = None if store_history is None else (1 if store_history else 0)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         if notify_thresholds is None:
             # Internal credential rotation and older PUT callers update only
             # fetcher config. Omitting thresholds must preserve both their
@@ -409,7 +485,7 @@ async def update_user_service(
                 """,
                 (
                     name,
-                    json.dumps(config),
+                    _encrypt_config(config),
                     category_id,
                     refresh_interval_minutes,
                     store_history_value,
@@ -438,7 +514,7 @@ async def update_user_service(
                 """,
                 (
                     name,
-                    json.dumps(config),
+                    _encrypt_config(config),
                     category_id,
                     json.dumps(normalized_thresholds),
                     refresh_interval_minutes,
@@ -462,8 +538,32 @@ async def update_user_service(
         await db.commit()
 
 
+async def merge_user_service_config(service_id: int, user_id: int, updates: dict) -> bool:
+    """Atomically merge fetcher-rotated credential keys into the latest stored
+    config without overwriting concurrent edits to name, category, or settings."""
+    if not updates:
+        return True
+    now = datetime.now(timezone.utc).isoformat()
+    async with _connect() as db:
+        async with db.execute(
+            "SELECT config FROM user_services WHERE id = ? AND user_id = ?",
+            (service_id, user_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+        if not row:
+            return False
+        current = _decrypt_config(row[0])
+        current.update(updates)
+        await db.execute(
+            "UPDATE user_services SET config = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+            (_encrypt_config(current), now, service_id, user_id),
+        )
+        await db.commit()
+        return True
+
+
 async def delete_user_service(service_id: int, user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             "DELETE FROM user_services WHERE id = ? AND user_id = ?", (service_id, user_id)
         )
@@ -479,7 +579,7 @@ async def delete_all_user_services(user_id: int) -> int:
     PRAGMA foreign_keys=ON for every connection. Keeping the cleanup explicit
     also makes the deletion behavior consistent for older installations.
     """
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         async with db.execute(
             "SELECT COUNT(*) FROM user_services WHERE user_id = ?", (user_id,)
         ) as cursor:
@@ -505,7 +605,7 @@ async def delete_all_user_services(user_id: int) -> int:
 
 async def delete_user_account(user_id: int) -> bool:
     """Permanently delete a user and all data that belongs to the account."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             """
             DELETE FROM service_usage_history
@@ -532,7 +632,7 @@ async def delete_user_account(user_id: int) -> bool:
 
 
 async def get_service_notify_armed(user_service_id: int, threshold_type: str) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         async with db.execute(
             "SELECT armed FROM service_notify_state WHERE user_service_id = ? AND threshold_type = ?",
             (user_service_id, threshold_type),
@@ -543,7 +643,7 @@ async def get_service_notify_armed(user_service_id: int, threshold_type: str) ->
 
 async def set_service_notify_armed(user_service_id: int, threshold_type: str, armed: bool):
     now = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             """
             INSERT INTO service_notify_state (user_service_id, threshold_type, armed, updated_at)
@@ -558,7 +658,7 @@ async def set_service_notify_armed(user_service_id: int, threshold_type: str, ar
 
 async def add_push_subscription(user_id: int, endpoint: str, p256dh: str, auth: str):
     now = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             """
             INSERT INTO push_subscriptions (user_id, endpoint, p256dh, auth, created_at)
@@ -571,7 +671,7 @@ async def add_push_subscription(user_id: int, endpoint: str, p256dh: str, auth: 
 
 
 async def delete_push_subscription(user_id: int, endpoint: str):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             "DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint = ?", (user_id, endpoint)
         )
@@ -579,13 +679,13 @@ async def delete_push_subscription(user_id: int, endpoint: str):
 
 
 async def delete_push_subscription_by_endpoint(endpoint: str):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute("DELETE FROM push_subscriptions WHERE endpoint = ?", (endpoint,))
         await db.commit()
 
 
 async def get_push_subscriptions(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT * FROM push_subscriptions WHERE user_id = ?", (user_id,)
@@ -607,7 +707,7 @@ async def _prune_usage_history(db, user_service_id: int):
 
 async def save_service_usage(user_service_id: int, data: dict) -> bool:
     now = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         cursor = await db.execute(
             """
             INSERT INTO service_usage_history (user_service_id, data, fetched_at)
@@ -641,7 +741,7 @@ async def get_service_usage_history(user_service_id: int, since: str | None = No
     if since:
         where += " AND fetched_at >= ?"
         params.append(since)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         async with db.execute(
             f"SELECT COUNT(*) FROM service_usage_history WHERE {where}", params
         ) as cursor:
@@ -664,7 +764,7 @@ async def get_service_usage_history(user_service_id: int, since: str | None = No
 
 
 async def get_latest_service_usage(user_service_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         async with db.execute(
             "SELECT data, fetched_at FROM service_usage_history WHERE user_service_id = ? ORDER BY id DESC LIMIT 1",
             (user_service_id,),
@@ -676,7 +776,7 @@ async def get_latest_service_usage(user_service_id: int):
 
 
 async def get_categories(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT * FROM categories WHERE user_id = ? ORDER BY position ASC, id ASC", (user_id,)
@@ -687,7 +787,7 @@ async def get_categories(user_id: int):
 
 async def create_category(user_id: int, name: str) -> int:
     now = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         async with db.execute(
             "SELECT COALESCE(MAX(position), -1) + 1 FROM categories WHERE user_id = ?", (user_id,)
         ) as cursor:
@@ -702,7 +802,7 @@ async def create_category(user_id: int, name: str) -> int:
 
 
 async def update_category(category_id: int, user_id: int, name: str) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         cursor = await db.execute(
             "UPDATE categories SET name = ? WHERE id = ? AND user_id = ?", (name, category_id, user_id)
         )
@@ -711,7 +811,7 @@ async def update_category(category_id: int, user_id: int, name: str) -> bool:
 
 
 async def delete_category(category_id: int, user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         # No FK-cascade reliance elsewhere in this file, so clear the
         # reference explicitly -- affected services fall back to Uncategorized.
         await db.execute(
@@ -723,7 +823,7 @@ async def delete_category(category_id: int, user_id: int):
 
 
 async def move_category(category_id: int, user_id: int, direction: str) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT * FROM categories WHERE user_id = ? ORDER BY position ASC, id ASC", (user_id,)
@@ -752,7 +852,7 @@ OIDC_STATE_MAX_AGE = timedelta(minutes=10)
 async def create_oidc_state() -> str:
     state = secrets.token_urlsafe(32)
     now = datetime.now(timezone.utc)
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         # Best-effort cleanup of abandoned states, piggybacked on the next
         # authorize call rather than a separate scheduled job.
         await db.execute(
@@ -765,7 +865,7 @@ async def create_oidc_state() -> str:
 
 async def consume_oidc_state(state: str) -> bool:
     """Single-use: returns whether it was valid, and deletes it either way."""
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         async with db.execute("SELECT created_at FROM oidc_states WHERE state = ?", (state,)) as cursor:
             row = await cursor.fetchone()
         await db.execute("DELETE FROM oidc_states WHERE state = ?", (state,))
@@ -781,7 +881,7 @@ async def consume_oidc_state(state: str) -> bool:
 async def create_password_reset_token(user_id: int) -> str:
     token = secrets.token_urlsafe(32)
     now = datetime.now(timezone.utc).isoformat()
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         # Only one live reset link per user, same as candlr.
         await db.execute("DELETE FROM password_reset_tokens WHERE user_id = ?", (user_id,))
         await db.execute(
@@ -793,7 +893,7 @@ async def create_password_reset_token(user_id: int) -> str:
 
 
 async def get_password_reset_token(token: str):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT * FROM password_reset_tokens WHERE token = ?", (token,)
@@ -803,7 +903,7 @@ async def get_password_reset_token(token: str):
 
 
 async def delete_password_reset_token(token: str):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute("DELETE FROM password_reset_tokens WHERE token = ?", (token,))
         await db.commit()
 
@@ -818,7 +918,7 @@ def _row_to_2fa(row) -> dict:
 
 
 async def get_2fa(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute("SELECT * FROM two_factor_auth WHERE user_id = ?", (user_id,)) as cursor:
             row = await cursor.fetchone()
@@ -831,14 +931,14 @@ async def ensure_2fa_row(user_id: int) -> dict:
     existing = await get_2fa(user_id)
     if existing:
         return existing
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute("INSERT OR IGNORE INTO two_factor_auth (user_id) VALUES (?)", (user_id,))
         await db.commit()
     return await get_2fa(user_id)
 
 
 async def get_2fa_by_challenge_hash(challenge_hash: str):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT * FROM two_factor_auth WHERE challenge_hash = ?", (challenge_hash,)
@@ -848,7 +948,7 @@ async def get_2fa_by_challenge_hash(challenge_hash: str):
 
 
 async def set_2fa_pending(user_id: int, pending_secret: str, pending_expires_at: str):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             "UPDATE two_factor_auth SET pending_secret = ?, pending_expires_at = ? WHERE user_id = ?",
             (pending_secret, pending_expires_at, user_id),
@@ -857,7 +957,7 @@ async def set_2fa_pending(user_id: int, pending_secret: str, pending_expires_at:
 
 
 async def enable_2fa(user_id: int, secret: str, recovery_hashes: list, last_step: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             """
             UPDATE two_factor_auth
@@ -871,7 +971,7 @@ async def enable_2fa(user_id: int, secret: str, recovery_hashes: list, last_step
 
 
 async def disable_2fa(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             """
             UPDATE two_factor_auth
@@ -886,7 +986,7 @@ async def disable_2fa(user_id: int):
 
 
 async def set_2fa_challenge(user_id: int, challenge_hash: str, challenge_expires_at: str):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             "UPDATE two_factor_auth SET challenge_hash = ?, challenge_expires_at = ? WHERE user_id = ?",
             (challenge_hash, challenge_expires_at, user_id),
@@ -895,7 +995,7 @@ async def set_2fa_challenge(user_id: int, challenge_hash: str, challenge_expires
 
 
 async def clear_2fa_challenge(user_id: int):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             "UPDATE two_factor_auth SET challenge_hash = NULL, challenge_expires_at = NULL WHERE user_id = ?",
             (user_id,),
@@ -904,7 +1004,7 @@ async def clear_2fa_challenge(user_id: int):
 
 
 async def update_2fa_recovery_hashes(user_id: int, recovery_hashes: list):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             "UPDATE two_factor_auth SET recovery_hashes = ? WHERE user_id = ?",
             (json.dumps(recovery_hashes), user_id),
@@ -913,7 +1013,7 @@ async def update_2fa_recovery_hashes(user_id: int, recovery_hashes: list):
 
 
 async def record_2fa_success(user_id: int, last_step: int, recovery_hashes: list):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             """
             UPDATE two_factor_auth
@@ -926,7 +1026,7 @@ async def record_2fa_success(user_id: int, last_step: int, recovery_hashes: list
 
 
 async def record_2fa_failure(user_id: int, failures: int, locked_until: str | None):
-    async with aiosqlite.connect(DB_PATH) as db:
+    async with _connect() as db:
         await db.execute(
             "UPDATE two_factor_auth SET failures = ?, locked_until = NULL WHERE user_id = ?"
             if locked_until is None

@@ -21,6 +21,7 @@ class GenericFieldExtractionTests(unittest.TestCase):
             "type": "progress",
             "symbol": "",
             "value": 1,
+            "history": False,
             "total": 250,
         }])
 
@@ -46,6 +47,7 @@ class GenericFieldExtractionTests(unittest.TestCase):
                     "type": field_type,
                     "symbol": "",
                     "value": 75,
+                    "history": False,
                     "total": 100,
                 }])
 
@@ -57,6 +59,7 @@ class GenericFieldExtractionTests(unittest.TestCase):
             "type": "text",
             "symbol": "",
             "value": "Free",
+            "history": False,
         }])
 
 

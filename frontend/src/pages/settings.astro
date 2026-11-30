@@ -1421,7 +1421,10 @@ import Layout from '../layouts/Layout.astro';
   </style>
 
   <script>
+    import { escapeHtml } from '../lib/html';
+
     let allCategories: any[] = [];
+
     let currentAccountUser: any = null;
     let accountHasTwoFactor = false;
 
@@ -1432,12 +1435,6 @@ import Layout from '../layouts/Layout.astro';
         return null;
       }
       return token;
-    }
-
-    function escapeHtml(value: unknown): string {
-      const element = document.createElement('div');
-      element.textContent = String(value ?? '');
-      return element.innerHTML;
     }
 
     // ── Account ──
@@ -1967,6 +1964,12 @@ import Layout from '../layouts/Layout.astro';
         localStorage.removeItem('auth_token');
         localStorage.removeItem('auth_user');
         localStorage.removeItem('dash_order');
+        if ('caches' in window) {
+          try {
+            const keys = await caches.keys();
+            await Promise.all(keys.map((k) => caches.delete(k)));
+          } catch {}
+        }
         window.location.href = '/login';
       } catch (error: any) {
         if (errorEl) {

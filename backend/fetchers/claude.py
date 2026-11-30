@@ -2,6 +2,8 @@ import re
 
 import httpx
 
+from url_safety import validate_outbound_url
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
     "Accept": "*/*",
@@ -90,6 +92,11 @@ async def fetch_claude(config: dict = None) -> dict:
     if not cookies_raw or not org_url:
         return {"configured": False, "error": "Not configured"}
 
+    try:
+        org_url = validate_outbound_url(org_url, allowed_hosts=("claude.ai",), require_https=True)
+    except ValueError as e:
+        return {"configured": True, "status": "error", "error": str(e)}
+
     cookies = parse_cookie_string(cookies_raw)
     org_id = _extract_org_id(org_url)
 
@@ -100,7 +107,7 @@ async def fetch_claude(config: dict = None) -> dict:
                 headers=HEADERS,
                 cookies=cookies,
                 timeout=15,
-                follow_redirects=True,
+                follow_redirects=False,
             )
             r.raise_for_status()
             data = r.json()

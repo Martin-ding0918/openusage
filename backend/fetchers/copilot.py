@@ -1,3 +1,5 @@
+import time
+
 import httpx
 
 # Device flow client id used by VS Code's Copilot Chat extension. GitHub does not
@@ -14,11 +16,22 @@ TOKEN_HEADERS = {
     "Editor-Version": "vscode/1.104.1",
 }
 
-# Single-user local app: one device flow can be in progress at a time.
-_pending_flow: dict = {}
+# Per-user in-progress device flows keyed by user_id, with TTL pruning.
+_PENDING_FLOW_TTL_SECONDS = 900
+_pending_flows: dict[int, dict] = {}
 
 
-async def start_device_flow() -> dict:
+def _prune_pending_flows() -> None:
+    now = time.monotonic()
+    expired = [
+        uid for uid, flow in _pending_flows.items()
+        if now - flow.get("created_at", 0) > _PENDING_FLOW_TTL_SECONDS
+    ]
+    for uid in expired:
+        _pending_flows.pop(uid, None)
+
+
+async def start_device_flow(user_id: int) -> dict:
     async with httpx.AsyncClient() as client:
         r = await client.post(
             DEVICE_CODE_URL,
@@ -29,20 +42,31 @@ async def start_device_flow() -> dict:
         r.raise_for_status()
         data = r.json()
 
-    _pending_flow["device_code"] = data["device_code"]
-    _pending_flow["interval"] = data.get("interval", 5)
+    _prune_pending_flows()
+    interval = data.get("interval", 5)
+    _pending_flows[user_id] = {
+        "device_code": data["device_code"],
+        "interval": interval,
+        "created_at": time.monotonic(),
+    }
 
     return {
         "device_code": data["device_code"],
         "user_code": data["user_code"],
         "verification_uri": data["verification_uri"],
         "expires_in": data.get("expires_in", 900),
-        "interval": _pending_flow["interval"],
+        "interval": interval,
     }
 
 
-async def poll_device_flow(device_code: str = None) -> dict:
-    code = device_code or _pending_flow.get("device_code")
+async def poll_device_flow(user_id: int, device_code: str = None) -> dict:
+    _prune_pending_flows()
+    flow = _pending_flows.get(user_id)
+    if not flow:
+        return {"status": "error", "error": "No sign-in in progress"}
+    if device_code and device_code != flow.get("device_code"):
+        return {"status": "error", "error": "Invalid device code for this session"}
+    code = flow.get("device_code")
     if not code:
         return {"status": "error", "error": "No sign-in in progress"}
 
@@ -64,19 +88,19 @@ async def poll_device_flow(device_code: str = None) -> dict:
     if error == "authorization_pending":
         return {"status": "pending"}
     if error == "slow_down":
-        _pending_flow["interval"] = data.get("interval", _pending_flow.get("interval", 5) + 5)
-        return {"status": "pending", "interval": _pending_flow["interval"]}
+        flow["interval"] = data.get("interval", flow.get("interval", 5) + 5)
+        return {"status": "pending", "interval": flow["interval"]}
     if error == "expired_token":
-        _pending_flow.clear()
+        _pending_flows.pop(user_id, None)
         return {"status": "expired"}
     if error == "access_denied":
-        _pending_flow.clear()
+        _pending_flows.pop(user_id, None)
         return {"status": "denied"}
     if error:
-        _pending_flow.clear()
+        _pending_flows.pop(user_id, None)
         return {"status": "error", "error": error}
 
-    _pending_flow.clear()
+    _pending_flows.pop(user_id, None)
     token = data.get("access_token")
     return {"status": "ok", "token": token}
 

@@ -930,6 +930,8 @@ import ServiceManager from '../components/ServiceManager.astro';
 </style>
 
 <script>
+  import { escapeHtml } from '../lib/html';
+
   const token = localStorage.getItem('auth_token');
   if (!token) {
     window.location.href = '/login';
@@ -1019,12 +1021,6 @@ import ServiceManager from '../components/ServiceManager.astro';
       candidate = new Date(year, month, clampedDay(year, month), 23, 59, 59);
     }
     return candidate;
-  }
-
-  function escapeHtml(s: any): string {
-    return String(s ?? '').replace(/[&<>"']/g, (c) => ({
-      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-    } as Record<string, string>)[c]);
   }
 
   function normalizeProgressLabel(label: string): string {
@@ -1147,12 +1143,12 @@ import ServiceManager from '../components/ServiceManager.astro';
       <div class="hero">
         ${ring(leftPct, usedPct, block.resets_at, windowMs)}
         <div class="hero-meta">
-          <div class="hero-label">${label}${extra ? ` <span class="lrow-extra">${extra}</span>` : ''}</div>
+          <div class="hero-label">${escapeHtml(label)}${extra ? ` <span class="lrow-extra">${escapeHtml(extra)}</span>` : ''}</div>
           ${block.resets_at ? `
-            ${countdown ? `<div class="hero-resets-cap">Resets in</div><div class="hero-resets-val">${countdown}</div>` : ''}
-            <div class="hero-resets-date">${fmtDate(block.resets_at)}</div>
+            ${countdown ? `<div class="hero-resets-cap">Resets in</div><div class="hero-resets-val">${escapeHtml(countdown)}</div>` : ''}
+            <div class="hero-resets-date">${escapeHtml(fmtDate(block.resets_at))}</div>
           ` : `
-            <div class="hero-resets-idle">${idleText || 'No active session'}</div>
+            <div class="hero-resets-idle">${escapeHtml(idleText || 'No active session')}</div>
           `}
         </div>
       </div>`;
@@ -1166,18 +1162,18 @@ import ServiceManager from '../components/ServiceManager.astro';
     return `
       <div class="lrow">
         <div class="lrow-top">
-          <span class="lrow-label">${label}</span>
+          <span class="lrow-label">${escapeHtml(label)}</span>
           <span class="lrow-pct ${cls}">${100 - pct}% left</span>
         </div>
         <div class="bar-wrap">
           <div class="bar-fill ${cls}" style="width:${pct}%"></div>
           <div class="bar-tick" style="left:${pct}%"></div>
         </div>
-        ${extra ? `<div class="lrow-extra-below">${extra}</div>` : ''}
+        ${extra ? `<div class="lrow-extra-below">${escapeHtml(extra)}</div>` : ''}
         ${resetsAt ? `
           <div class="lrow-resets">
-            <div class="lrow-resets-countdown">Resets in ${countdown}</div>
-            <div class="lrow-resets-date">${fmtDate(resetsAt)}</div>
+            <div class="lrow-resets-countdown">Resets in ${escapeHtml(countdown)}</div>
+            <div class="lrow-resets-date">${escapeHtml(fmtDate(resetsAt))}</div>
           </div>` : ''}
       </div>`;
   }
@@ -1185,13 +1181,13 @@ import ServiceManager from '../components/ServiceManager.astro';
   function rowTwoLine(line1: string, line2: string) {
     return `
       <div class="lrow-resets" style="padding: 4px 0;">
-        <div class="lrow-resets-countdown">${line1}</div>
-        <div class="lrow-resets-date">${line2}</div>
+        <div class="lrow-resets-countdown">${escapeHtml(line1)}</div>
+        <div class="lrow-resets-date">${escapeHtml(line2)}</div>
       </div>`;
   }
 
   function row(label: string, value: string, cls: string = '') {
-    return `<div class="row"><span class="lbl">${label}</span><span class="val ${cls}">${value}</span></div>`;
+    return `<div class="row"><span class="lbl">${escapeHtml(label)}</span><span class="val ${cls}">${escapeHtml(value)}</span></div>`;
   }
 
   function planRow(plan: string | null) {
@@ -1526,7 +1522,7 @@ import ServiceManager from '../components/ServiceManager.astro';
                 }))
               )
             : []);
-      let html = planRow(d.plan ? escapeHtml(String(d.plan)) : null);
+      let html = planRow(d.plan ? String(d.plan) : null);
       const severities: any[] = [];
       const windowMsFor = (win: string | undefined) => {
         const w = String(win || '').toLowerCase();
@@ -1556,7 +1552,7 @@ import ServiceManager from '../components/ServiceManager.astro';
         const heroWindowMs = windowMsFor(hero.window);
         severities.push(getUsageSeverity(heroPct, hero.resets_at ?? null, heroWindowMs));
         html += heroBlock(
-          escapeHtml(String(hero.label ?? 'Quota')),
+          String(hero.label ?? 'Quota'),
           { utilization: heroPct, resets_at: hero.resets_at ?? null },
           'Quota available',
           heroWindowMs
@@ -1567,11 +1563,11 @@ import ServiceManager from '../components/ServiceManager.astro';
           const pct = Number(limit.percent_used ?? 0);
           const winMs = windowMsFor(limit.window);
           severities.push(getUsageSeverity(pct, limit.resets_at ?? null, winMs));
-          html += listRow(escapeHtml(String(limit.label ?? 'Quota')), pct, limit.resets_at ?? null, '', winMs);
+          html += listRow(String(limit.label ?? 'Quota'), pct, limit.resets_at ?? null, '', winMs);
         });
       }
       if (d.email) {
-        html += `<hr class="divider">` + row('Account', escapeHtml(String(d.email)));
+        html += `<hr class="divider">` + row('Account', String(d.email));
       }
       body.innerHTML = staleWarning + html;
       setAccent(svcId, severities.length ? worstSeverity(severities) : 'ok');
@@ -1697,7 +1693,7 @@ import ServiceManager from '../components/ServiceManager.astro';
       setAccent(svcId, severities.length ? worstSeverity(severities) : 'ok');
 
     } else if (type === 'ollama_cloud') {
-      let html = planRow(d.plan ? escapeHtml(String(d.plan)) : null);
+      let html = planRow(d.plan ? String(d.plan) : null);
       const severities: any[] = [];
       if (typeof d.percent_used === 'number') {
         severities.push(getUsageSeverity(d.percent_used, d.resets_at ?? null, null));
@@ -1720,7 +1716,7 @@ import ServiceManager from '../components/ServiceManager.astro';
     } else if (type === 'opencode') {
       // Go subscribers get 5-hour / weekly / monthly meters (spend-based, in $);
       // everyone also gets their Zen credit balance and this month's spend.
-      let html = planRow(d.plan ? escapeHtml(String(d.plan)) : null);
+      let html = planRow(d.plan ? String(d.plan) : null);
       const severities: any[] = [];
       const meterExtra = (m: any) =>
         (typeof m.used === 'number' && typeof m.limit === 'number')
@@ -1805,7 +1801,7 @@ import ServiceManager from '../components/ServiceManager.astro';
       const planField = fields.find((f: any) => f.type === 'plan');
       let html = '';
       if (planField && planField.value != null && String(planField.value).trim() !== '') {
-        html += row(escapeHtml(planField.label || 'Plan'), escapeHtml(planField.value));
+        html += row(String(planField.label || 'Plan'), String(planField.value));
       }
       if (!fields.length) {
         html += '<p class="notice">No fields matched — check the field paths in Settings.</p>';
@@ -1814,7 +1810,7 @@ import ServiceManager from '../components/ServiceManager.astro';
           const ftype = f.type || 'text';
           if (ftype === 'plan') return;
           const isProgressLike = PROGRESS_FIELD_TYPES.has(ftype);
-          const label = escapeHtml(isProgressLike ? normalizeProgressLabel(f.label || '') : f.label);
+          const label = String(isProgressLike ? normalizeProgressLabel(f.label || '') : (f.label ?? ''));
           const bigCls = ftype === 'balance' ? 'big' : '';
 
           if (isProgressLike) {
@@ -1867,12 +1863,12 @@ import ServiceManager from '../components/ServiceManager.astro';
           } else if (ftype === 'currency') {
             const num = Number(f.value);
             const displayNum = isNaN(num) ? String(f.value ?? '—') : (Number.isInteger(num) ? num.toString() : num.toFixed(2));
-            html += row(label, escapeHtml(`${f.symbol || ''}${displayNum}`), bigCls);
+            html += row(label, `${f.symbol || ''}${displayNum}`, bigCls);
 
           } else if (ftype === 'balance') {
             const num = Number(f.value);
             const displayNum = isNaN(num) ? String(f.value ?? '—') : (Number.isInteger(num) ? num.toString() : num.toFixed(2));
-            html += row(label, escapeHtml(`${f.symbol || ''}${displayNum}`), bigCls);
+            html += row(label, `${f.symbol || ''}${displayNum}`, bigCls);
 
           } else if (ftype === 'reset_date') {
             if (f === resetField && hasRenderableProgress) return;
@@ -1905,7 +1901,7 @@ import ServiceManager from '../components/ServiceManager.astro';
               const iso = d2.toISOString();
               const isFuture = d2.getTime() > Date.now();
               const displayVal = isFuture ? `${fmtDate(iso)} (in ${fmtCountdown(iso)})` : fmtDate(iso);
-              html += row(label, escapeHtml(displayVal));
+              html += row(label, displayVal);
             }
 
           } else {
@@ -1915,7 +1911,7 @@ import ServiceManager from '../components/ServiceManager.astro';
             } else if (val == null) {
               val = '—';
             }
-            html += row(label, escapeHtml(val), bigCls);
+            html += row(label, String(val), bigCls);
           }
         });
       }
@@ -2472,9 +2468,7 @@ import ServiceManager from '../components/ServiceManager.astro';
     if (historyButton) {
       event.preventDefault();
       event.stopPropagation();
-      const el = document.createElement('textarea');
-      el.innerHTML = historyButton.dataset.svcName || '';
-      openHistoryModal(Number(historyButton.dataset.svcId), el.value);
+      openHistoryModal(Number(historyButton.dataset.svcId), historyButton.dataset.svcName || '');
       return;
     }
     const editButton = target.closest('.card-edit-btn') as HTMLElement | null;
@@ -2553,7 +2547,10 @@ import ServiceManager from '../components/ServiceManager.astro';
     try {
       const parseRes = await fetch(importCfg.endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Authorization': `Bearer ${token}`,
+        },
         body: JSON.stringify({ curl }),
       });
       const parsed = await parseRes.json();

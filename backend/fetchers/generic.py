@@ -4,6 +4,8 @@ import re
 
 import httpx
 
+from url_safety import validate_outbound_url
+
 logger = logging.getLogger(__name__)
 
 _PATH_TOKEN_RE = re.compile(r"([^.\[\]]+)|\[(\d+)\]")
@@ -87,6 +89,10 @@ async def _execute_request(config: dict) -> dict:
     success_value = config.get("generic_success_value")
 
     url = _apply_template(url, api_key)
+    try:
+        url = validate_outbound_url(url)
+    except ValueError as e:
+        return {"error": str(e)}
 
     headers = {"Content-Type": "application/json"}
     if headers_raw:
@@ -106,7 +112,7 @@ async def _execute_request(config: dict) -> dict:
 
     timeout_config = httpx.Timeout(10.0, connect=5.0)
     try:
-        async with httpx.AsyncClient(timeout=timeout_config) as client:
+        async with httpx.AsyncClient(timeout=timeout_config, follow_redirects=False) as client:
             if method == "GET":
                 r = await client.get(url, headers=headers)
             else:

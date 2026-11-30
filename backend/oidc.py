@@ -36,12 +36,12 @@ def build_auth_url(state: str) -> str:
     return f"{OIDC_AUTH_URL}?{urlencode(params)}"
 
 
-def fetch_userinfo(code: str) -> dict:
+async def fetch_userinfo(code: str) -> dict:
     """Exchanges an authorization code for an access token, then fetches
     the provider's userinfo endpoint. Raises HTTPException on any failure."""
     try:
-        with httpx.Client(timeout=10.0) as client:
-            token_resp = client.post(
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            token_resp = await client.post(
                 OIDC_TOKEN_URL,
                 data={
                     "grant_type": "authorization_code",
@@ -59,7 +59,7 @@ def fetch_userinfo(code: str) -> dict:
             if not access_token:
                 raise HTTPException(status_code=400, detail="No access token in response")
 
-            userinfo_resp = client.get(
+            userinfo_resp = await client.get(
                 OIDC_USERINFO_URL,
                 headers={"Authorization": f"Bearer {access_token}"},
             )

@@ -1,4 +1,4 @@
-const CACHE_NAME = 'openusage-v4';
+const CACHE_NAME = 'openusage-v5';
 const STATIC_ASSETS = [
   '/',
   '/settings/',
@@ -42,14 +42,32 @@ self.addEventListener('activate', (event) => {
   );
 });
 
-// Fetch: Network-First strategy (attempts live fetch first; falls back to cache when offline)
+// Fetch: Network-Only for /api/ (never cache authenticated responses),
+// Network-First with cache fallback for static app shell assets.
 self.addEventListener('fetch', (event) => {
   if (event.request.method !== 'GET') return;
+
+  const url = new URL(event.request.url);
+  if (url.origin === self.location.origin && url.pathname.startsWith('/api/')) {
+    event.respondWith(
+      fetch(event.request).catch(
+        () =>
+          new Response(
+            JSON.stringify({ configured: true, status: 'error', error: 'Offline mode' }),
+            {
+              status: 503,
+              headers: { 'Content-Type': 'application/json' },
+            }
+          )
+      )
+    );
+    return;
+  }
 
   event.respondWith(
     fetch(event.request)
       .then((networkResponse) => {
-        if (networkResponse && networkResponse.status === 200) {
+        if (networkResponse && networkResponse.status === 200 && url.origin === self.location.origin) {
           const responseClone = networkResponse.clone();
           caches.open(CACHE_NAME).then((cache) => {
             cache.put(event.request, responseClone);

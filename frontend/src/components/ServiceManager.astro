@@ -1054,6 +1054,8 @@
 </style>
 
 <script>
+    import { escapeHtml } from '../lib/html';
+
     const SERVICE_TEMPLATES: { id: string; name: string; icon: string; defaultName: string }[] = [
       { id: 'custom', name: 'Custom API', icon: '/icons/custom.svg', defaultName: 'Custom API' },
       { id: 'claude', name: 'Claude (Anthropic)', icon: '/icons/claude.svg', defaultName: 'Claude Pro' },
@@ -1758,12 +1760,6 @@
       if (modal) modal.style.display = 'none';
     }
 
-    function escapeHtml(s: any): string {
-      return String(s ?? '').replace(/[&<>"']/g, (c) => ({
-        '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
-      } as Record<string, string>)[c]);
-    }
-
     function guessFieldLabel(path: string): string {
       const last = path.split(/[.\[]/).pop()?.replace(/\]$/, '') || path;
       const spaced = last.replace(/_/g, ' ').replace(/([a-z0-9])([A-Z])/g, '$1 $2');
@@ -2027,13 +2023,20 @@
     });
 
     // cURL Parsers
+    function authJsonHeaders(): Record<string, string> {
+      const token = getAuthToken();
+      return token
+        ? { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` }
+        : { 'Content-Type': 'application/json' };
+    }
+
     document.getElementById('claude-parse-btn')?.addEventListener('click', async () => {
       const curl = (document.getElementById('claude-curl') as HTMLTextAreaElement).value;
       const msg = document.getElementById('claude-curl-msg');
       try {
         const r = await fetch('/api/import-curl/claude', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authJsonHeaders(),
           body: JSON.stringify({ curl })
         });
         const res = await r.json();
@@ -2059,7 +2062,7 @@
       try {
         const r = await fetch('/api/import-curl/gemini', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authJsonHeaders(),
           body: JSON.stringify({ curl })
         });
         const res = await r.json();
@@ -2087,7 +2090,7 @@
       try {
         const r = await fetch('/api/import-curl/openai', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authJsonHeaders(),
           body: JSON.stringify({ curl })
         });
         const res = await r.json();
@@ -2113,7 +2116,7 @@
       try {
         const r = await fetch('/api/import-curl/chatgpt', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authJsonHeaders(),
           body: JSON.stringify({ curl })
         });
         const res = await r.json();
@@ -2138,7 +2141,7 @@
       try {
         const r = await fetch('/api/import-curl/opencode', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authJsonHeaders(),
           body: JSON.stringify({ curl })
         });
         const res = await r.json();
@@ -2164,7 +2167,7 @@
       try {
         const r = await fetch('/api/import-curl/ollama_cloud', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authJsonHeaders(),
           body: JSON.stringify({ curl })
         });
         const res = await r.json();
@@ -2200,7 +2203,10 @@
 
       try {
         if (startBtn) startBtn.disabled = true;
-        const r = await fetch('/api/copilot/device/start', { method: 'POST' });
+        const r = await fetch('/api/copilot/device/start', {
+          method: 'POST',
+          headers: authJsonHeaders(),
+        });
         const data = await r.json();
 
         if (data.user_code) {
@@ -2221,7 +2227,7 @@
             try {
               const pr = await fetch('/api/copilot/device/poll', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: authJsonHeaders(),
                 body: JSON.stringify({ device_code: data.device_code })
               });
               const pdata = await pr.json();
